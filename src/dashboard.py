@@ -9,7 +9,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from src.exporters import report_to_csv, report_to_json
 from src.guardrails import AUTHORIZATION_NOTICE
@@ -158,8 +158,8 @@ def render_dashboard_html(notice: str = AUTHORIZATION_NOTICE) -> str:
         <div class="subtitle">Computer Networks Course Project &middot; Localhost-First Connect Scanner</div>
       </div>
       <div style="display:flex; gap:8px;">
-        <a class="btn btn-secondary" href="/api/export/json">Export JSON</a>
-        <a class="btn btn-secondary" href="/api/export/csv">Export CSV</a>
+        <button id="export-json-btn" class="btn btn-secondary" type="button">Export JSON</button>
+        <button id="export-csv-btn" class="btn btn-secondary" type="button">Export CSV</button>
       </div>
     </header>
 
@@ -344,10 +344,51 @@ def render_dashboard_html(notice: str = AUTHORIZATION_NOTICE) -> str:
     fetch("/api/report").then((r) => r.json()).then((data) => {{
       if (data && data.report) renderReport(data.report);
     }});
+
+    function downloadText(filename, content, mimeType) {{
+      const blob = new Blob([content], {{ type: mimeType }});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }}
+
+    document.getElementById("export-json-btn").addEventListener("click", () => {{
+      if (!currentReport) {{
+        window.location.href = "/api/export/json";
+        return;
+      }}
+      downloadText("scan_report.json", JSON.stringify(currentReport, null, 2) + "\\n", "application/json");
+    }});
+
+    document.getElementById("export-csv-btn").addEventListener("click", () => {{
+      if (!currentReport) {{
+        window.location.href = "/api/export/csv";
+        return;
+      }}
+      const headers = ["port", "state", "service", "latency_ms", "reason", "banner"];
+      const csvEscape = (val) => {{
+        const s = String(val ?? "");
+        return /[",\\n\\r]/.test(s) ? `"${{s.replace(/"/g, '""')}}"` : s;
+      }};
+      const lines = [headers.join(",")];
+      for (const row of currentReport.results) {{
+        lines.push(headers.map((h) => csvEscape(h === "banner" ? (row.banner || "") : row[h])).join(","));
+      }}
+      downloadText("scan_report.csv", lines.join("\\n") + "\\n", "text/csv");
+    }});
   </script>
 </body>
 </html>
 """
+
+
+MAX_WEB_PORTS = 100
+MAX_WEB_TIMEOUT = 5.0
 
 
 def execute_dashboard_scan(payload: dict[str, Any], state: DashboardState) -> tuple[int, dict[str, Any]]:
@@ -356,10 +397,16 @@ def execute_dashboard_scan(payload: dict[str, Any], state: DashboardState) -> tu
         target = str(payload.get("target") or "127.0.0.1").strip()
         ports_raw = str(payload.get("ports") or "").strip()
         ports = parse_ports(ports_raw) if ports_raw else DEFAULT_PORTS
+        if len(ports) > MAX_WEB_PORTS:
+            raise ValueError(
+                f"Web dashboard scans are capped at {MAX_WEB_PORTS} ports per request (got {len(ports)}). "
+                "Use the CLI for larger ranges."
+            )
+        timeout = min(float(payload.get("timeout", 1.0)), MAX_WEB_TIMEOUT)
         config = ScanConfig(
             target=target,
             ports=ports,
-            timeout=float(payload.get("timeout", 1.0)),
+            timeout=timeout,
             concurrency=int(payload.get("concurrency", 100)),
             delay=float(payload.get("delay", 0.01)),
             grab_banner=bool(payload.get("grab_banner", False)),
@@ -389,15 +436,31 @@ def make_handler(state: DashboardState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        @staticmethod
+        def _resolve_route(raw_path: str) -> str:
+            parsed = urlparse(raw_path)
+            route_param = parse_qs(parsed.query).get("route", [None])[0]
+            if route_param == "report" or parsed.path == "/api/report":
+                return "report"
+            if route_param == "scan" or parsed.path == "/api/scan":
+                return "scan"
+            if route_param == "export-json" or parsed.path == "/api/export/json":
+                return "export-json"
+            if route_param == "export-csv" or parsed.path == "/api/export/csv":
+                return "export-csv"
+            if parsed.path in ("/", "/api/index"):
+                return "home"
+            return "not-found"
+
         def do_GET(self) -> None:
-            parsed = urlparse(self.path)
-            if parsed.path == "/":
+            route = self._resolve_route(self.path)
+            if route == "home":
                 html_bytes = render_dashboard_html().encode("utf-8")
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                 return
 
             report = state.get_report()
-            if parsed.path == "/api/report":
+            if route == "report":
                 payload = {"report": report.to_dict() if report else None}
                 self._send_bytes(
                     HTTPStatus.OK,
@@ -406,7 +469,7 @@ def make_handler(state: DashboardState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            if parsed.path == "/api/export/json":
+            if route == "export-json":
                 if report is None:
                     self._send_bytes(
                         HTTPStatus.NOT_FOUND,
@@ -422,7 +485,7 @@ def make_handler(state: DashboardState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            if parsed.path == "/api/export/csv":
+            if route == "export-csv":
                 if report is None:
                     self._send_bytes(
                         HTTPStatus.NOT_FOUND,
@@ -441,8 +504,7 @@ def make_handler(state: DashboardState) -> type[BaseHTTPRequestHandler]:
             self._send_bytes(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error": "Not found"}')
 
         def do_POST(self) -> None:
-            parsed = urlparse(self.path)
-            if parsed.path != "/api/scan":
+            if self._resolve_route(self.path) != "scan":
                 self._send_bytes(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error": "Not found"}')
                 return
 

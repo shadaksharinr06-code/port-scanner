@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/", "destination": "/api/index" },
+    { "source": "/api/report", "destination": "/api/index?route=report" },
+    { "source": "/api/scan", "destination": "/api/index?route=scan" },
+    { "source": "/api/export/json", "destination": "/api/index?route=export-json" },
+    { "source": "/api/export/csv", "destination": "/api/index?route=export-csv" }
+  ]
+}

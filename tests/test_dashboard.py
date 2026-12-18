@@ -6,7 +6,7 @@ import socket
 import unittest
 from unittest.mock import patch
 
-from src.dashboard import DashboardState, execute_dashboard_scan, render_dashboard_html
+from src.dashboard import DashboardState, execute_dashboard_scan, make_handler, render_dashboard_html
 from src.guardrails import ResolvedTarget
 from src.models import PortResult, PortState, ScanReport, ScanSummary, TargetScope
 
@@ -17,6 +17,23 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("AUTHORIZED USE ONLY", page)
         self.assertIn("TCP Port Scanner Dashboard", page)
         self.assertIn("/api/scan", page)
+
+    def test_handler_resolves_direct_and_rewritten_routes(self) -> None:
+        handler_cls = make_handler(DashboardState())
+        self.assertEqual(handler_cls._resolve_route("/"), "home")
+        self.assertEqual(handler_cls._resolve_route("/api/index"), "home")
+        self.assertEqual(handler_cls._resolve_route("/api/report"), "report")
+        self.assertEqual(handler_cls._resolve_route("/api/index?route=report"), "report")
+        self.assertEqual(handler_cls._resolve_route("/api/scan"), "scan")
+        self.assertEqual(handler_cls._resolve_route("/api/index?route=scan"), "scan")
+        self.assertEqual(handler_cls._resolve_route("/api/export/json"), "export-json")
+        self.assertEqual(handler_cls._resolve_route("/api/index?route=export-csv"), "export-csv")
+
+    def test_execute_dashboard_scan_rejects_excessive_port_count(self) -> None:
+        state = DashboardState()
+        status, body = execute_dashboard_scan({"target": "127.0.0.1", "ports": "1-200"}, state)
+        self.assertEqual(status, 400)
+        self.assertIn("capped at 100 ports", body["error"])
 
     def test_execute_dashboard_scan_blocks_external_by_default(self) -> None:
         state = DashboardState()

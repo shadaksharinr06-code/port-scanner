@@ -11,3 +11,4 @@ reports/
 *.json
 *.csv
 !pyproject.toml
+!vercel.json
