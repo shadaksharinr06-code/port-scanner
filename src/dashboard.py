@@ -422,112 +422,141 @@ def execute_dashboard_scan(payload: dict[str, Any], state: DashboardState) -> tu
         return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
 
+def resolve_route(raw_path: str) -> str:
+    """Resolve direct or Vercel-rewritten request paths to logical route names."""
+    parsed = urlparse(raw_path)
+    route_param = parse_qs(parsed.query).get("route", [None])[0]
+    if route_param == "report" or parsed.path == "/api/report":
+        return "report"
+    if route_param == "scan" or parsed.path == "/api/scan":
+        return "scan"
+    if route_param == "export-json" or parsed.path == "/api/export/json":
+        return "export-json"
+    if route_param == "export-csv" or parsed.path == "/api/export/csv":
+        return "export-csv"
+    if parsed.path in ("/", "/api/index"):
+        return "home"
+    return "not-found"
+
+
+def _send_bytes(
+    req_handler: BaseHTTPRequestHandler,
+    status: int,
+    content_type: str,
+    body: bytes,
+    extra_headers: dict[str, str] | None = None,
+) -> None:
+    req_handler.send_response(status)
+    req_handler.send_header("Content-Type", content_type)
+    req_handler.send_header("Content-Length", str(len(body)))
+    if extra_headers:
+        for key, value in extra_headers.items():
+            req_handler.send_header(key, value)
+    req_handler.end_headers()
+    req_handler.wfile.write(body)
+
+
+def handle_get(req_handler: BaseHTTPRequestHandler, state: DashboardState) -> None:
+    """Handle GET requests for the dashboard HTML, JSON report, and exports."""
+    route = resolve_route(req_handler.path)
+    if route == "home":
+        html_bytes = render_dashboard_html().encode("utf-8")
+        _send_bytes(req_handler, HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+        return
+
+    report = state.get_report()
+    if route == "report":
+        payload = {"report": report.to_dict() if report else None}
+        _send_bytes(
+            req_handler,
+            HTTPStatus.OK,
+            "application/json; charset=utf-8",
+            json.dumps(payload).encode("utf-8"),
+        )
+        return
+
+    if route == "export-json":
+        if report is None:
+            _send_bytes(
+                req_handler,
+                HTTPStatus.NOT_FOUND,
+                "application/json; charset=utf-8",
+                b'{"error": "No scan report available yet."}',
+            )
+            return
+        _send_bytes(
+            req_handler,
+            HTTPStatus.OK,
+            "application/json; charset=utf-8",
+            report_to_json(report).encode("utf-8"),
+            {"Content-Disposition": 'attachment; filename="scan_report.json"'},
+        )
+        return
+
+    if route == "export-csv":
+        if report is None:
+            _send_bytes(
+                req_handler,
+                HTTPStatus.NOT_FOUND,
+                "application/json; charset=utf-8",
+                b'{"error": "No scan report available yet."}',
+            )
+            return
+        _send_bytes(
+            req_handler,
+            HTTPStatus.OK,
+            "text/csv; charset=utf-8",
+            report_to_csv(report).encode("utf-8"),
+            {"Content-Disposition": 'attachment; filename="scan_report.csv"'},
+        )
+        return
+
+    _send_bytes(req_handler, HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error": "Not found"}')
+
+
+def handle_post(req_handler: BaseHTTPRequestHandler, state: DashboardState) -> None:
+    """Handle POST requests for executing dashboard scans."""
+    if resolve_route(req_handler.path) != "scan":
+        _send_bytes(req_handler, HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error": "Not found"}')
+        return
+
+    length = int(req_handler.headers.get("Content-Length", "0"))
+    raw_body = req_handler.rfile.read(length) if length > 0 else b"{}"
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("JSON body must be an object.")
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        _send_bytes(
+            req_handler,
+            HTTPStatus.BAD_REQUEST,
+            "application/json; charset=utf-8",
+            json.dumps({"error": f"Invalid JSON payload: {exc}"}).encode("utf-8"),
+        )
+        return
+
+    status, response_data = execute_dashboard_scan(payload, state)
+    _send_bytes(
+        req_handler,
+        status,
+        "application/json; charset=utf-8",
+        json.dumps(response_data).encode("utf-8"),
+    )
+
+
 def make_handler(state: DashboardState) -> type[BaseHTTPRequestHandler]:
     """Create a request handler bound to a shared DashboardState instance."""
 
     class DashboardHandler(BaseHTTPRequestHandler):
-        def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            if extra_headers:
-                for key, value in extra_headers.items():
-                    self.send_header(key, value)
-            self.end_headers()
-            self.wfile.write(body)
-
         @staticmethod
         def _resolve_route(raw_path: str) -> str:
-            parsed = urlparse(raw_path)
-            route_param = parse_qs(parsed.query).get("route", [None])[0]
-            if route_param == "report" or parsed.path == "/api/report":
-                return "report"
-            if route_param == "scan" or parsed.path == "/api/scan":
-                return "scan"
-            if route_param == "export-json" or parsed.path == "/api/export/json":
-                return "export-json"
-            if route_param == "export-csv" or parsed.path == "/api/export/csv":
-                return "export-csv"
-            if parsed.path in ("/", "/api/index"):
-                return "home"
-            return "not-found"
+            return resolve_route(raw_path)
 
         def do_GET(self) -> None:
-            route = self._resolve_route(self.path)
-            if route == "home":
-                html_bytes = render_dashboard_html().encode("utf-8")
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
-                return
-
-            report = state.get_report()
-            if route == "report":
-                payload = {"report": report.to_dict() if report else None}
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    "application/json; charset=utf-8",
-                    json.dumps(payload).encode("utf-8"),
-                )
-                return
-
-            if route == "export-json":
-                if report is None:
-                    self._send_bytes(
-                        HTTPStatus.NOT_FOUND,
-                        "application/json; charset=utf-8",
-                        b'{"error": "No scan report available yet."}',
-                    )
-                    return
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    "application/json; charset=utf-8",
-                    report_to_json(report).encode("utf-8"),
-                    {"Content-Disposition": 'attachment; filename="scan_report.json"'},
-                )
-                return
-
-            if route == "export-csv":
-                if report is None:
-                    self._send_bytes(
-                        HTTPStatus.NOT_FOUND,
-                        "application/json; charset=utf-8",
-                        b'{"error": "No scan report available yet."}',
-                    )
-                    return
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    "text/csv; charset=utf-8",
-                    report_to_csv(report).encode("utf-8"),
-                    {"Content-Disposition": 'attachment; filename="scan_report.csv"'},
-                )
-                return
-
-            self._send_bytes(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error": "Not found"}')
+            handle_get(self, state)
 
         def do_POST(self) -> None:
-            if self._resolve_route(self.path) != "scan":
-                self._send_bytes(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"error": "Not found"}')
-                return
-
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                payload = json.loads(raw_body.decode("utf-8"))
-                if not isinstance(payload, dict):
-                    raise ValueError("JSON body must be an object.")
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                self._send_bytes(
-                    HTTPStatus.BAD_REQUEST,
-                    "application/json; charset=utf-8",
-                    json.dumps({"error": f"Invalid JSON payload: {exc}"}).encode("utf-8"),
-                )
-                return
-
-            status, response_data = execute_dashboard_scan(payload, state)
-            self._send_bytes(
-                status,
-                "application/json; charset=utf-8",
-                json.dumps(response_data).encode("utf-8"),
-            )
+            handle_post(self, state)
 
         def log_message(self, format: str, *args: Any) -> None:
             return

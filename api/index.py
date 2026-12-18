@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 import sys
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.dashboard import DashboardState, make_handler
+from src.dashboard import DashboardState, handle_get, handle_post
 
 _state = DashboardState()
-handler = make_handler(_state)
+
+
+class handler(BaseHTTPRequestHandler):
+    """Vercel serverless HTTP handler exporting `handler` directly."""
+
+    def do_GET(self) -> None:
+        handle_get(self, _state)
+
+    def do_POST(self) -> None:
+        handle_post(self, _state)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
